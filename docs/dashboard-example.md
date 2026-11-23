@@ -1,6 +1,6 @@
 # 示例：在 Kindle 上展示一个仪表盘
 
-这是「我想把一块仪表盘推到 Kindle 上」的完整实操示例。主示例是一个 **AI 额度仪表盘**：汇总本机 Claude、Codex、Grok、Kimi、GLM、MiniMax、DeepSeek 七家编程服务的额度使用情况推到设备上。它是一个纯 Go 程序，代码在 [examples/quota-dashboard/](../examples/quota-dashboard/)，同时演示了「在 Kindle 上做仪表盘」的推荐做法。
+这是「我想把一块仪表盘推到 Kindle 上」的完整实操示例。主示例是一个 **AI 额度仪表盘**：汇总本机 Claude、Codex、Grok、OpenCode、Kimi、GLM、MiniMax、DeepSeek 八家编程服务的额度使用情况推到设备上。它是一个纯 Go 程序，代码在 [examples/quota-dashboard/](../examples/quota-dashboard/)，同时演示了「在 Kindle 上做仪表盘」的推荐做法。
 
 面板支持两种显示格式，版式与文案完全一致，只换渲染链路：
 
@@ -20,17 +20,17 @@ export EINKRELAY_TOKEN=$(ssh root@192.168.15.244 'cat /var/local/einkrelay/token
 export DASHBOARD_FONT=/path/to/NotoSansCJKsc-Regular.otf
 
 cd examples/quota-dashboard
-go run .                          # image 模式：查询七家额度 → 渲染 PNG → 推送
+go run .                          # image 模式：查询八家额度 → 渲染 PNG → 推送
 go run . -format text             # text 模式：推送 Markdown，设备端排版
 go run . -o out.png               # image 只写本地文件（调版面时用）
 go run . -format text -o out.md   # text 只写本地 Markdown
 ```
 
-Kimi、GLM、MiniMax、DeepSeek 走按量 API key，程序从环境变量 `KIMI_API_KEY`、`ZHIPUAI_API_KEY`（或 `GLM_API_KEY`）、`MINIMAX_API_KEY`、`DEEPSEEK_API_KEY` 读取；其余三家用本机 CLI 已登录的凭据，不需要额外配置。某一家查不到（未登录、未设 key、网络失败）时面板照常渲染，该服务显示「查询失败」一行，不影响其他家。
+Kimi、GLM、MiniMax、DeepSeek 走按量 API key，程序从环境变量 `KIMI_API_KEY`、`ZHIPUAI_API_KEY`（或 `GLM_API_KEY`）、`MINIMAX_API_KEY`、`DEEPSEEK_API_KEY` 读取。OpenCode Go 用 `OPENCODE_GO_API_KEY`（没有再看 `OPENCODE_API_KEY`），否则读本机 OpenCode 已保存的 `opencode-go` 凭据。Claude、Codex、Grok 用本机 CLI 已登录的凭据，不需要额外配置。某一家查不到（未登录、未设 key、网络失败）时面板照常渲染，该服务显示「查询失败」一行，不影响其他家。
 
 ### 选择展示哪几家
 
-默认查询并展示全部七家。只订了其中几家、或不想让某一家的「查询失败」长期占着一行时，用 `-providers` 配置启用清单——**没启用的来源不会被查询，也不会出现在面板上**（少查一家也少一次网络往返）：
+默认查询并展示全部八家。只订了其中几家、或不想让某一家的「查询失败」长期占着一行时，用 `-providers` 配置启用清单——**没启用的来源不会被查询，也不会出现在面板上**（少查一家也少一次网络往返）：
 
 ```sh
 go run . -providers claude,codex,glm   # 只要这三家，且按此顺序展示
@@ -38,7 +38,7 @@ go run . -providers all,-grok          # 全部，但排除 Grok（!grok 同义�
 export DASHBOARD_PROVIDERS=claude,glm  # 同义的环境变量，适合后台常驻时写进启动脚本
 ```
 
-可用 ID：`claude`、`codex`、`grok`、`kimi`、`glm`、`minimax`、`deepseek`（大小写不敏感），`all` 表示全部。留空等价于 `all`；配置里的顺序就是面板上的顺序；写了不认识的 ID 或一家都没启用时程序直接报错退出，不会静默推一块空面板。命令行 `-providers` 优先于 `DASHBOARD_PROVIDERS`。
+可用 ID：`claude`、`codex`、`grok`、`opencode`、`kimi`、`glm`、`minimax`、`deepseek`（大小写不敏感），`all` 表示全部。留空等价于 `all`；配置里的顺序就是面板上的顺序；写了不认识的 ID 或一家都没启用时程序直接报错退出，不会静默推一块空面板。命令行 `-providers` 优先于 `DASHBOARD_PROVIDERS`。
 
 ### 快速测试显示功能（无需构建）
 
@@ -55,7 +55,7 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: text/markdown; c
   --data-binary @examples/dashboard.md "http://$KINDLE:8080/v1/display/markdown?font_size=21"
 ```
 
-## 七家的额度从哪来
+## 八家的额度从哪来
 
 所有端点都在本机实测可用；凭据只从本机既有位置读取，程序不打印、不上传它们，请求全部发往各服务的官方域名。
 
@@ -64,6 +64,7 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: text/markdown; c
 | Claude | macOS Keychain「Claude Code-credentials」（Linux 回退 `~/.claude/.credentials.json`） | `api.anthropic.com/api/oauth/usage` | 5 小时 / 本周 |
 | Codex | `~/.codex/auth.json` | `chatgpt.com/backend-api/wham/usage` | 按订阅周期 |
 | Grok | `~/.grok/auth.json` | `cli-chat-proxy.grok.com/v1/billing?format=credits`（周/月额度池，与 CLI `/usage` 同源）+ `/v1/billing`（月度 API credits）；套餐名回退 `grok.com/rest/subscriptions` | 本周（统一计费）/ 本月（API credits） |
+| OpenCode | `OPENCODE_GO_API_KEY`，否则 `OPENCODE_API_KEY`，再否则 v2 凭据库 `~/.local/share/opencode/opencode.db` 里的 `opencode-go`（没有再回退 `opencode`，再没有才读 `auth.json`） | `opencode.ai/inference/go/v1/usage` | 5 小时 / 本周 / 本月 |
 | Kimi | 环境变量 `KIMI_API_KEY` | `api.kimi.com/coding/v1/usages` | 5 小时 / 本周 |
 | GLM | 环境变量 `ZHIPUAI_API_KEY` | `open.bigmodel.cn/api/monitor/usage/quota/limit` | 5 小时 / 本周 |
 | MiniMax | 环境变量 `MINIMAX_API_KEY` | `api.minimaxi.com/v1/api/openplatform/coding_plan/remains` | 5 小时 / 本周 |
@@ -73,7 +74,8 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: text/markdown; c
 
 - Claude / GLM / Kimi 返回「已用百分比」，MiniMax 返回「剩余百分比」（程序换算成已用），Grok 统一计费用户返回周额度池百分比（`creditUsagePercent`），另附月度 API credits 的已用/总额。面板一律统一成「已用百分比 + 重置倒计时」展示。
 - **Grok 的坑**：裸 `/v1/billing` 只给月度 API credits，对 SuperGrok / X Premium+ 等统一计费用户**不是**限制 Build 的那条额度；真正的周额度池在 `?format=credits`（与 Grok CLI `/usage` 同源，`currentPeriod.type=USAGE_PERIOD_TYPE_WEEKLY`）。程序两路都查，周额度池优先展示。`creditUsagePercent` 是 proto3 标量，已用 0% 时字段会被省略——按 0 展示，不要画成「—」。billing 里经常没有 `subscriptionTier`，套餐名回退到 `grok.com/rest/subscriptions`。
-- **绝对量（已用/总额）只有部分服务提供**：Grok 月度 API credits、Kimi、GLM（额度点数）会返回，直接并进条后文字（如「已用 53% · 53/100」）；Grok 周额度池、MiniMax（多数情况）、Claude、Codex 服务端只给百分比——没有绝对量不是程序没做，是上游没有数据。
+- **OpenCode Go** 的三条窗口共用一个月度额度：5 小时是月度的 20%，本周是 50%，本月是 100%。接口只给已用百分比和重置时间，不给绝对量。`percent` 省略且 `status` 为 `rate-limited` 时按 100% 展示。套餐名接口不返回，面板写「Go」。
+- **绝对量（已用/总额）只有部分服务提供**：Grok 月度 API credits、Kimi、GLM（额度点数）会返回，直接并进条后文字（如「已用 53% · 53/100」）；Grok 周额度池、OpenCode Go、MiniMax（多数情况）、Claude、Codex 服务端只给百分比——没有绝对量不是程序没做，是上游没有数据。
 - DeepSeek 是按量账户，没有窗口与重置概念，面板上也**不显示具体金额**：以 `deepSeekBalanceFull`（默认 ¥1000）为满额基准线性换算——余额 ≥ ¥1000 显示「已用 0% · 可用 100%」；余额 ¥900 显示「已用 10% · 可用 90%」；余额 0 显示「已用 100% · 可用 0%」。进度条与其它服务一致按「已用」填充。
 - **嵌套额度的展示规则**：5 小时 ⊂ 本周 ⊂ 本月。短周期的实际可用额度受所有更长周期约束——周额度用尽时，5 小时窗口即便自己的计数为零也照样不可用。因此短周期行的展示值取 `max(自身已用%, 更长周期已用%)`，被覆盖的行标注「受本周/本月额度限制」，自身重置时间与原始计数不再展示（能否使用取决于长周期，其数值见对应长周期行）。
 

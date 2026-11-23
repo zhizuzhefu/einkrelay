@@ -1,4 +1,4 @@
-// Command quota-dashboard 汇总本机七家 AI 编程服务的额度使用情况，
+// Command quota-dashboard 汇总本机八家 AI 编程服务的额度使用情况，
 // 渲染成一张适合电子墨水屏的灰度 PNG，并推送给 EInkRelay。
 //
 // 数据源（全部在本机实测可用）：
@@ -6,6 +6,7 @@
 //	Claude      Keychain「Claude Code-credentials」→ api.anthropic.com/api/oauth/usage
 //	Codex       ~/.codex/auth.json                → chatgpt.com/backend-api/wham/usage
 //	Grok        ~/.grok/auth.json                 → cli-chat-proxy.grok.com/v1/billing?format=credits（周/月额度池）+ /v1/billing（月度 API credits）；套餐名回退 grok.com/rest/subscriptions
+//	OpenCode Go OPENCODE_GO_API_KEY / OpenCode 凭据 → opencode.ai/inference/go/v1/usage
 //	Kimi        环境变量 KIMI_API_KEY              → api.kimi.com/coding/v1/usages
 //	GLM         环境变量 ZHIPUAI_API_KEY           → open.bigmodel.cn/api/monitor/usage/quota/limit
 //
@@ -20,7 +21,7 @@
 //
 //	DASHBOARD_FONT=/path/to/NotoSansCJKsc-Regular.otf \
 //	EINKRELAY_HOST=192.168.15.244:8080 EINKRELAY_TOKEN=... \
-//	go run .                # 查询七家额度 → 渲染 → 推送到 Kindle
+//	go run .                # 查询八家额度 → 渲染 → 推送到 Kindle
 //
 //	go run . -o out.png                       # 只渲染到本地文件，不推送
 //	go run . -providers claude,codex,glm      # 只查这三家，按此顺序展示
@@ -38,6 +39,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -512,6 +514,400 @@ func grokSubscriptionPlan(ctx context.Context, auth map[string]string) string {
 		}
 	}
 	return ""
+}
+
+// ─── OpenCode Go ──────────────────────────────────────────────────────────
+
+// opencodeUsageURL 是 OpenCode Go 文档里的用量端点。rolling / weekly / monthly
+// 分别对应 5 小时、本周、本月，percent 是已用百分比。
+var opencodeUsageURL = "https://opencode.ai/inference/go/v1/usage"
+
+// lookupOpenCodeAPIKey 便于测试替换；生产实现见 readOpenCodeAPIKey。
+var lookupOpenCodeAPIKey = readOpenCodeAPIKey
+
+type opencodeMeter struct {
+	Status   string `json:"status"`
+	Percent  float64
+	ResetsAt string `json:"resetsAt"`
+}
+
+func (m *opencodeMeter) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Status   string          `json:"status"`
+		Percent  json.RawMessage `json:"percent"`
+		ResetsAt string          `json:"resetsAt"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	m.Status = raw.Status
+	m.ResetsAt = raw.ResetsAt
+	m.Percent = -1
+	if len(raw.Percent) == 0 || string(raw.Percent) == "null" {
+		if raw.Status == "rate-limited" {
+			m.Percent = 100
+		}
+		return nil
+	}
+	if err := json.Unmarshal(raw.Percent, &m.Percent); err != nil {
+		return err
+	}
+	return nil
+}
+
+type opencodeUsageResponse struct {
+	Plan  string `json:"plan"`
+	Usage struct {
+		Rolling *opencodeMeter `json:"rolling"`
+		Weekly  *opencodeMeter `json:"weekly"`
+		Monthly *opencodeMeter `json:"monthly"`
+	} `json:"usage"`
+}
+
+// opencodeStored 是一条已保存的 OpenCode 凭据，来自 auth.json、sqlite 或
+// `opencode auth export`。
+type opencodeStored struct {
+	IntegrationID string
+	Active        bool
+	Updated       int64
+	Value         json.RawMessage
+}
+
+func probeOpenCode(ctx context.Context) ServiceUsage {
+	s := ServiceUsage{Name: "OpenCode"}
+	key, err := lookupOpenCodeAPIKey()
+	if err != nil {
+		s.Err = err
+		return s
+	}
+	var resp opencodeUsageResponse
+	if err := getJSON(ctx, opencodeUsageURL, map[string]string{
+		"Authorization": "Bearer " + key,
+		"user-agent":    "quota-dashboard",
+	}, &resp); err != nil {
+		s.Err = err
+		return s
+	}
+	s.Plan = strings.TrimSpace(resp.Plan)
+	if s.Plan == "" {
+		s.Plan = "Go"
+	}
+	s.Windows = opencodeWindows(resp)
+	if len(s.Windows) == 0 {
+		s.Err = errors.New("响应中没有额度窗口")
+	}
+	return s
+}
+
+func opencodeWindows(resp opencodeUsageResponse) []Window {
+	items := []struct {
+		label string
+		meter *opencodeMeter
+	}{
+		{"5小时", resp.Usage.Rolling},
+		{"本周", resp.Usage.Weekly},
+		{"本月", resp.Usage.Monthly},
+	}
+	var out []Window
+	for _, item := range items {
+		if item.meter == nil || item.meter.Percent < 0 {
+			continue
+		}
+		out = append(out, Window{
+			Label:       item.label,
+			UsedPercent: item.meter.Percent,
+			ResetAt:     parseResetTime(item.meter.ResetsAt),
+		})
+	}
+	return out
+}
+
+// readOpenCodeAPIKey 按「显式环境变量 → OpenCode v2 凭据库 → auth.json」找
+// Go 的 API key。v2 的 `opencode auth` 写 sqlite，auth.json 只兜旧版。
+// opencode-go 优先于 Console 的 opencode，避免用错工作区的 key。
+func readOpenCodeAPIKey() (string, error) {
+	for _, env := range []string{"OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"} {
+		if k := strings.TrimSpace(os.Getenv(env)); k != "" {
+			return k, nil
+		}
+	}
+	if k, read := opencodeKeyFromDatabases(); read {
+		if k != "" {
+			return k, nil
+		}
+	} else if k := opencodeKeyFromCLI(); k != "" {
+		return k, nil
+	}
+	for _, path := range opencodeAuthCandidates() {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		if k := opencodeKeyFromAuthJSON(raw); k != "" {
+			return k, nil
+		}
+	}
+	return "", errors.New("未找到 OpenCode Go 凭据（设置 OPENCODE_GO_API_KEY，或在 OpenCode 里连接 OpenCode Go）")
+}
+
+func opencodeAuthCandidates() []string {
+	var out []string
+	if p := strings.TrimSpace(os.Getenv("OPENCODE_AUTH_JSON")); p != "" {
+		out = append(out, p)
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" {
+		out = append(out, filepath.Join(xdg, "opencode", "auth.json"))
+	}
+	if runtime.GOOS == "darwin" {
+		out = append(out, homePath("Library", "Application Support", "opencode", "auth.json"))
+	}
+	out = append(out, homePath(".local", "share", "opencode", "auth.json"))
+	return out
+}
+
+func opencodeDBCandidates() []string {
+	var out []string
+	if p := strings.TrimSpace(os.Getenv("OPENCODE_DB")); p != "" {
+		out = append(out, p)
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" {
+		out = append(out, filepath.Join(xdg, "opencode", "opencode.db"))
+	}
+	out = append(out, homePath(".local", "share", "opencode", "opencode.db"))
+	return out
+}
+
+// opencodeKeyFromAuthJSON 解析 OpenCode v1 auth.json，以及 v2 曾用过的
+// {accounts, active} 形状。认 type=api / type=key 的 key 字段。
+func opencodeKeyFromAuthJSON(raw []byte) string {
+	raw = bytesTrimSpace(raw)
+	if len(raw) == 0 {
+		return ""
+	}
+	var doc map[string]json.RawMessage
+	if json.Unmarshal(raw, &doc) != nil {
+		return ""
+	}
+	if accounts, ok := doc["accounts"]; ok {
+		if k := opencodeKeyFromAccounts(accounts, doc["active"]); k != "" {
+			return k
+		}
+	}
+	var stored []opencodeStored
+	for _, id := range []string{"opencode-go", "opencode"} {
+		msg, ok := doc[id]
+		if !ok {
+			continue
+		}
+		stored = append(stored, opencodeStored{IntegrationID: id, Active: true, Value: msg})
+	}
+	return pickOpenCodeKey(stored)
+}
+
+func opencodeKeyFromAccounts(accountsRaw, activeRaw json.RawMessage) string {
+	var accounts map[string]json.RawMessage
+	if json.Unmarshal(accountsRaw, &accounts) != nil {
+		return ""
+	}
+	var active map[string]string
+	_ = json.Unmarshal(activeRaw, &active)
+	var stored []opencodeStored
+	for _, id := range []string{"opencode-go", "opencode"} {
+		entry, ok := accounts[id]
+		if !ok {
+			continue
+		}
+		if opencodeKeyFromValue(entry) != "" {
+			stored = append(stored, opencodeStored{IntegrationID: id, Active: true, Value: entry})
+			continue
+		}
+		var nested map[string]json.RawMessage
+		if json.Unmarshal(entry, &nested) != nil {
+			continue
+		}
+		credIDs := make([]string, 0, len(nested))
+		for credID := range nested {
+			credIDs = append(credIDs, credID)
+		}
+		sort.Strings(credIDs)
+		for _, credID := range credIDs {
+			stored = append(stored, opencodeStored{
+				IntegrationID: id,
+				Active:        active[id] == "" || active[id] == credID,
+				Value:         nested[credID],
+			})
+		}
+	}
+	return pickOpenCodeKey(stored)
+}
+
+func opencodeKeyFromValue(raw json.RawMessage) string {
+	if len(bytesTrimSpace(raw)) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var asString string
+	if json.Unmarshal(raw, &asString) == nil {
+		asString = strings.TrimSpace(asString)
+		if strings.HasPrefix(asString, "{") {
+			return opencodeKeyFromValue(json.RawMessage(asString))
+		}
+		return asString
+	}
+	var obj struct {
+		Type   string `json:"type"`
+		Key    string `json:"key"`
+		APIKey string `json:"apiKey"`
+	}
+	if json.Unmarshal(raw, &obj) != nil {
+		return ""
+	}
+	switch obj.Type {
+	case "oauth", "external":
+		return ""
+	}
+	if k := strings.TrimSpace(obj.Key); k != "" {
+		return k
+	}
+	return strings.TrimSpace(obj.APIKey)
+}
+
+func pickOpenCodeKey(items []opencodeStored) string {
+	rank := func(id string) int {
+		switch id {
+		case "opencode-go":
+			return 0
+		case "opencode":
+			return 1
+		default:
+			return 2
+		}
+	}
+	best := -1
+	for i := range items {
+		if opencodeKeyFromValue(items[i].Value) == "" || rank(items[i].IntegrationID) > 1 {
+			continue
+		}
+		if best < 0 || opencodeStoredLess(items[i], items[best], rank) {
+			best = i
+		}
+	}
+	if best < 0 {
+		return ""
+	}
+	return opencodeKeyFromValue(items[best].Value)
+}
+
+func opencodeStoredLess(a, b opencodeStored, rank func(string) int) bool {
+	if ra, rb := rank(a.IntegrationID), rank(b.IntegrationID); ra != rb {
+		return ra < rb
+	}
+	if a.Active != b.Active {
+		return a.Active
+	}
+	return a.Updated > b.Updated
+}
+
+// opencodeKeyFromDatabases 读 OpenCode v2 的 credential 表。
+// ok 为 false 表示一个库都没读成（没有 sqlite3、文件不存在或查询失败），
+// 调用方再退到 CLI。读成了但没有 Go key 时 ok 为 true、key 为空。
+func opencodeKeyFromDatabases() (string, bool) {
+	sqlite3, err := exec.LookPath("sqlite3")
+	if err != nil {
+		return "", false
+	}
+	sawDB := false
+	for _, path := range opencodeDBCandidates() {
+		if st, err := os.Stat(path); err != nil || st.IsDir() {
+			continue
+		}
+		key, ok := opencodeKeyFromDB(sqlite3, path)
+		if !ok {
+			continue
+		}
+		sawDB = true
+		if key != "" {
+			return key, true
+		}
+	}
+	return "", sawDB
+}
+
+func opencodeKeyFromDB(sqlite3, path string) (string, bool) {
+	// 列名全部写成别名。sqlite3 -json 用结果列名做键，表达式当列名时不稳定。
+	query := `SELECT integration_id AS integration_id,
+COALESCE(active, 0) AS active,
+time_updated AS updated,
+value AS value
+FROM credential
+WHERE integration_id IN ('opencode-go', 'opencode')`
+	cmd := exec.Command(sqlite3, "-json", path, query)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", false
+	}
+	if len(bytesTrimSpace(out)) == 0 {
+		return "", true
+	}
+	var rows []struct {
+		IntegrationID string `json:"integration_id"`
+		Active        int    `json:"active"`
+		Updated       int64  `json:"updated"`
+		Value         string `json:"value"`
+	}
+	if json.Unmarshal(out, &rows) != nil {
+		return "", false
+	}
+	items := make([]opencodeStored, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, opencodeStored{
+			IntegrationID: row.IntegrationID,
+			Active:        row.Active != 0,
+			Updated:       row.Updated,
+			Value:         json.RawMessage(row.Value),
+		})
+	}
+	return pickOpenCodeKey(items), true
+}
+
+func opencodeKeyFromCLI() string {
+	bin, err := exec.LookPath("opencode")
+	if err != nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	var items []opencodeStored
+	for _, id := range []string{"opencode-go", "opencode"} {
+		cmd := exec.CommandContext(ctx, bin, "auth", "export", id)
+		out, err := cmd.Output()
+		if err != nil {
+			continue
+		}
+		var rows []struct {
+			IntegrationID string          `json:"integrationID"`
+			Active        bool            `json:"active"`
+			Value         json.RawMessage `json:"value"`
+		}
+		if json.Unmarshal(out, &rows) != nil {
+			continue
+		}
+		for _, row := range rows {
+			integration := row.IntegrationID
+			if integration == "" {
+				integration = id
+			}
+			items = append(items, opencodeStored{
+				IntegrationID: integration,
+				Active:        row.Active,
+				Value:         row.Value,
+			})
+		}
+	}
+	return pickOpenCodeKey(items)
+}
+
+func bytesTrimSpace(b []byte) []byte {
+	return []byte(strings.TrimSpace(string(b)))
 }
 
 // ─── Kimi ─────────────────────────────────────────────────────────────────

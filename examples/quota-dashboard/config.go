@@ -20,6 +20,7 @@ var allProviders = []provider{
 	{ID: "claude", Name: "Claude", Probe: probeClaude},
 	{ID: "codex", Name: "Codex", Probe: probeCodex},
 	{ID: "grok", Name: "Grok", Probe: probeGrok},
+	{ID: "opencode", Name: "OpenCode", Probe: probeOpenCode},
 	{ID: "kimi", Name: "Kimi", Probe: probeKimi},
 	{ID: "glm", Name: "GLM", Probe: probeGLM},
 	{ID: "minimax", Name: "MiniMax", Probe: probeMiniMax},
