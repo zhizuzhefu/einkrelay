@@ -1,4 +1,4 @@
-// Command quota-dashboard 汇总本机八家 AI 编程服务的额度使用情况，
+// Command quota-dashboard 汇总本机九家 AI 编程服务的额度使用情况，
 // 渲染成一张适合电子墨水屏的灰度 PNG，并推送给 EInkRelay。
 //
 // 数据源（全部在本机实测可用）：
@@ -7,6 +7,7 @@
 //	Codex       ~/.codex/auth.json                → chatgpt.com/backend-api/wham/usage
 //	Grok        ~/.grok/auth.json                 → cli-chat-proxy.grok.com/v1/billing?format=credits（周/月额度池）+ /v1/billing（月度 API credits）；套餐名回退 grok.com/rest/subscriptions
 //	OpenCode Go OPENCODE_GO_API_KEY / OpenCode 凭据 → opencode.ai/inference/go/v1/usage
+//	Antigravity 本机 agy CLI 登录态                → agy usage --json（Gemini 模型池）
 //	Kimi        环境变量 KIMI_API_KEY              → api.kimi.com/coding/v1/usages
 //	GLM         环境变量 ZHIPUAI_API_KEY           → open.bigmodel.cn/api/monitor/usage/quota/limit
 //
@@ -21,7 +22,7 @@
 //
 //	DASHBOARD_FONT=/path/to/NotoSansCJKsc-Regular.otf \
 //	EINKRELAY_HOST=192.168.15.244:8080 EINKRELAY_TOKEN=... \
-//	go run .                # 查询八家额度 → 渲染 → 推送到 Kindle
+//	go run .                # 查询九家额度 → 渲染 → 推送到 Kindle
 //
 //	go run . -o out.png                       # 只渲染到本地文件，不推送
 //	go run . -providers claude,codex,glm      # 只查这三家，按此顺序展示
@@ -34,10 +35,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -908,6 +911,287 @@ func opencodeKeyFromCLI() string {
 
 func bytesTrimSpace(b []byte) []byte {
 	return []byte(strings.TrimSpace(string(b)))
+}
+
+// ─── Antigravity (agy) ────────────────────────────────────────────────────
+
+const agyAttemptTimeout = 35 * time.Second
+
+var (
+	// runAgyUsage 便于单测替换；生产实现见 execAgyUsage。
+	runAgyUsage   = execAgyUsage
+	agyRetryDelay = time.Second
+	ansiEscapeRe  = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+)
+
+type agyBucket struct {
+	ID                string  `json:"id"`
+	Name              string  `json:"name"`
+	Window            string  `json:"window"`
+	RemainingFraction float64 `json:"remaining_fraction"`
+	ResetTime         any     `json:"reset_time"`
+	Disabled          bool    `json:"disabled"`
+}
+
+type agyGroup struct {
+	ID      string      `json:"id"`
+	Name    string      `json:"name"`
+	Buckets []agyBucket `json:"buckets"`
+}
+
+type agyUsageResponse struct {
+	Status  string `json:"status"`
+	Message string `json:"message"`
+	Error   string `json:"error"`
+	Command struct {
+		Data struct {
+			Groups []agyGroup `json:"groups"`
+		} `json:"data"`
+	} `json:"command"`
+}
+
+func findAgyBinary() (string, error) {
+	if bin, err := exec.LookPath("agy"); err == nil {
+		return bin, nil
+	}
+	if candidate := homePath(".local", "bin", "agy"); candidate != "" {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return candidate, nil
+		}
+	}
+	return "", errors.New("未找到 agy CLI（请安装 agy 或确认其在 PATH / ~/.local/bin/agy 可执行）")
+}
+
+func summarizeAgyStderr(stderr []byte) string {
+	clean := ansiEscapeRe.ReplaceAllString(string(stderr), "")
+	clean = strings.ReplaceAll(clean, "\r\n", "\n")
+	var parts []string
+	for _, line := range strings.Split(clean, "\n") {
+		// 同一行里的 \r 通常是 spinner 覆盖帧，只保留最后一帧非空文本。
+		last := ""
+		for _, seg := range strings.Split(line, "\r") {
+			if t := strings.TrimSpace(seg); t != "" {
+				last = t
+			}
+		}
+		if last != "" {
+			parts = append(parts, last)
+		}
+	}
+	summary := strings.Join(parts, "; ")
+	runes := []rune(summary)
+	if len(runes) > 160 {
+		return string(runes[:160]) + "..."
+	}
+	return summary
+}
+
+func formatAgyExecError(err error, attemptTimedOut bool) error {
+	if attemptTimedOut {
+		return fmt.Errorf("agy usage 执行超时（%s）", agyAttemptTimeout)
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		if summary := summarizeAgyStderr(exitErr.Stderr); summary != "" {
+			return fmt.Errorf("agy usage 失败: %s", summary)
+		}
+		return fmt.Errorf("agy usage 退出异常: %v", err)
+	}
+	return fmt.Errorf("agy usage 执行失败: %w", err)
+}
+
+func isRetryableAgyExecError(rawErr, formattedErr error) bool {
+	if errors.Is(rawErr, exec.ErrNotFound) || errors.Is(rawErr, os.ErrNotExist) || errors.Is(rawErr, os.ErrPermission) {
+		return false
+	}
+	msg := strings.ToLower(formattedErr.Error())
+	for _, phrase := range []string{
+		"not signed in",
+		"not authenticated",
+		"unauthenticated",
+		"not logged in",
+		"login required",
+		"authentication required",
+		"waiting for authentication",
+		"未登录",
+	} {
+		if strings.Contains(msg, phrase) {
+			return false
+		}
+	}
+	return true
+}
+
+func execAgyUsage(ctx context.Context) ([]byte, error) {
+	bin, err := findAgyBinary()
+	if err != nil {
+		return nil, err
+	}
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(agyRetryDelay):
+			}
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, agyAttemptTimeout)
+		out, err := exec.CommandContext(attemptCtx, bin, "usage", "--json").Output()
+		attemptTimedOut := errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		cancel()
+		if err == nil {
+			return out, nil
+		}
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("agy usage 已取消: %w", ctx.Err())
+		}
+		lastErr = formatAgyExecError(err, attemptTimedOut)
+		if !isRetryableAgyExecError(err, lastErr) {
+			return nil, lastErr
+		}
+	}
+	return nil, lastErr
+}
+
+func agyWindowLabel(window, id string) string {
+	w := strings.ToLower(strings.TrimSpace(window))
+	switch w {
+	case "5h":
+		return "5小时"
+	case "weekly":
+		return "本周"
+	case "monthly":
+		return "本月"
+	}
+	if w != "" {
+		return ""
+	}
+	lid := strings.ToLower(strings.TrimSpace(id))
+	switch {
+	case strings.Contains(lid, "5h"):
+		return "5小时"
+	case strings.Contains(lid, "weekly"):
+		return "本周"
+	case strings.Contains(lid, "monthly"):
+		return "本月"
+	}
+	return ""
+}
+
+func agyWindowOrder(label string) int {
+	switch label {
+	case "5小时":
+		return 0
+	case "本周":
+		return 1
+	case "本月":
+		return 2
+	default:
+		return 3
+	}
+}
+
+func agyUsedPercent(remaining float64) float64 {
+	if math.IsNaN(remaining) || math.IsInf(remaining, -1) {
+		return 100
+	}
+	if math.IsInf(remaining, 1) {
+		return 0
+	}
+	used := (1 - remaining) * 100
+	if used < 0 {
+		return 0
+	}
+	if used > 100 {
+		return 100
+	}
+	return used
+}
+
+func agyGroupWindows(g agyGroup) []Window {
+	var windows []Window
+	for _, b := range g.Buckets {
+		label := agyWindowLabel(b.Window, b.ID)
+		if label == "" {
+			continue
+		}
+		resetAt := parseResetTime(b.ResetTime)
+		// proto3 Timestamp 零值常表现为 1970-01-01T00:00:00Z；Go 中 IsZero() 为 false，
+		// 若不归零会导致 render.go 误判为过去时间而输出「即将重置」。
+		if !resetAt.IsZero() && resetAt.Unix() <= 0 {
+			resetAt = time.Time{}
+		}
+		windows = append(windows, Window{
+			Label:       label,
+			UsedPercent: agyUsedPercent(b.RemainingFraction),
+			ResetAt:     resetAt,
+		})
+	}
+	return windows
+}
+
+func parseAgyUsage(raw []byte) ([]Window, error) {
+	var resp agyUsageResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("解析 agy 输出失败: %w", err)
+	}
+	if resp.Status != "" && resp.Status != "SUCCESS" {
+		detail := strings.TrimSpace(resp.Error)
+		if detail == "" {
+			detail = strings.TrimSpace(resp.Message)
+		}
+		if detail != "" {
+			return nil, fmt.Errorf("agy 返回状态 %s: %s", resp.Status, detail)
+		}
+		return nil, fmt.Errorf("agy 返回状态 %s", resp.Status)
+	}
+
+	var chosen []Window
+	for _, g := range resp.Command.Data.Groups {
+		if len(g.Buckets) == 0 || !strings.Contains(strings.ToLower(g.Name), "gemini") {
+			continue
+		}
+		if ws := agyGroupWindows(g); len(ws) > 0 {
+			chosen = ws
+			break
+		}
+	}
+	if len(chosen) == 0 {
+		for _, g := range resp.Command.Data.Groups {
+			if len(g.Buckets) == 0 {
+				continue
+			}
+			if ws := agyGroupWindows(g); len(ws) > 0 {
+				chosen = ws
+				break
+			}
+		}
+	}
+	if len(chosen) == 0 {
+		return nil, errors.New("agy 响应中没有有效额度窗口")
+	}
+
+	sort.SliceStable(chosen, func(i, j int) bool {
+		return agyWindowOrder(chosen[i].Label) < agyWindowOrder(chosen[j].Label)
+	})
+	return chosen, nil
+}
+
+func probeAgy(ctx context.Context) ServiceUsage {
+	s := ServiceUsage{Name: "Antigravity"}
+	raw, err := runAgyUsage(ctx)
+	if err != nil {
+		s.Err = err
+		return s
+	}
+	windows, err := parseAgyUsage(raw)
+	if err != nil {
+		s.Err = err
+		return s
+	}
+	s.Windows = windows
+	return s
 }
 
 // ─── Kimi ─────────────────────────────────────────────────────────────────
