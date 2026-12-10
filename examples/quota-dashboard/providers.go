@@ -7,6 +7,7 @@
 //	Codex       ~/.codex/auth.json                → chatgpt.com/backend-api/wham/usage
 //	Grok        ~/.grok/auth.json                 → cli-chat-proxy.grok.com/v1/billing?format=credits（周/月额度池）+ /v1/billing（月度 API credits）；套餐名回退 grok.com/rest/subscriptions
 //	OpenCode Go OPENCODE_GO_API_KEY / OpenCode 凭据 → opencode.ai/inference/go/v1/usage
+//	Command Code COMMANDCODE_API_KEY               → api.commandcode.ai/v1/billing/credits
 //	Antigravity 本机 agy CLI 登录态                → agy usage --json（Gemini 模型池）
 //	Kimi        环境变量 KIMI_API_KEY              → api.kimi.com/coding/v1/usages
 //	GLM         环境变量 ZHIPUAI_API_KEY           → open.bigmodel.cn/api/monitor/usage/quota/limit
@@ -911,6 +912,121 @@ func opencodeKeyFromCLI() string {
 
 func bytesTrimSpace(b []byte) []byte {
 	return []byte(strings.TrimSpace(string(b)))
+}
+
+// ─── Command Code GOAT ────────────────────────────────────────────────────
+
+var commandCodeCreditsURL = "https://api.commandcode.ai/v1/billing/credits"
+
+// lookupCommandCodeAPIKey 便于测试替换；生产实现见 readCommandCodeAPIKey。
+var lookupCommandCodeAPIKey = readCommandCodeAPIKey
+
+type commandCodeWindow struct {
+	Used     float64 `json:"used"`
+	Cap      float64 `json:"cap"`
+	Exceeded bool    `json:"exceeded"`
+	ResetAt  any     `json:"resetAt"`
+}
+
+type commandCodeCredits struct {
+	MonthlyCredits   float64 `json:"monthlyCredits"`
+	PurchasedCredits float64 `json:"purchasedCredits"`
+	FreeCredits      float64 `json:"freeCredits"`
+}
+
+type commandCodeCreditsResponse struct {
+	Plan         string              `json:"plan"`
+	Credits      *commandCodeCredits `json:"credits"`
+	WindowLimits struct {
+		FiveHour *commandCodeWindow `json:"fiveHour"`
+		Weekly   *commandCodeWindow `json:"weekly"`
+	} `json:"windowLimits"`
+}
+
+func readCommandCodeAPIKey() (string, error) {
+	for _, env := range []string{"COMMANDCODE_API_KEY", "COMMAND_CODE_API_KEY"} {
+		if k := strings.TrimSpace(os.Getenv(env)); k != "" {
+			return k, nil
+		}
+	}
+	return "", errors.New("未设置 COMMANDCODE_API_KEY")
+}
+
+func commandCodeWindows(resp commandCodeCreditsResponse) []Window {
+	items := []struct {
+		label string
+		win   *commandCodeWindow
+	}{
+		{"5小时", resp.WindowLimits.FiveHour},
+		{"本周", resp.WindowLimits.Weekly},
+	}
+	var out []Window
+	for _, item := range items {
+		if item.win == nil {
+			continue
+		}
+		var pct float64
+		switch {
+		case item.win.Exceeded:
+			pct = 100
+		case item.win.Cap > 0:
+			pct = item.win.Used / item.win.Cap * 100
+			if pct < 0 {
+				pct = 0
+			} else if pct > 100 {
+				pct = 100
+			}
+		default:
+			continue
+		}
+		out = append(out, Window{
+			Label:       item.label,
+			UsedPercent: pct,
+			ResetAt:     parseResetTime(item.win.ResetAt),
+		})
+	}
+	if resp.Credits != nil {
+		monthly := resp.Credits.MonthlyCredits
+		if monthly < 0 {
+			monthly = 0
+		}
+		note := fmt.Sprintf("剩余 $%.2f", monthly)
+		if resp.Credits.PurchasedCredits > 0 {
+			note = fmt.Sprintf("剩余 $%.2f（含充值 $%.2f）", monthly, resp.Credits.PurchasedCredits)
+		}
+		out = append(out, Window{
+			Label:       "本月",
+			UsedPercent: -1,
+			Note:        note,
+		})
+	}
+	return out
+}
+
+func probeCommandCode(ctx context.Context) ServiceUsage {
+	s := ServiceUsage{Name: "Command Code"}
+	key, err := lookupCommandCodeAPIKey()
+	if err != nil {
+		s.Err = err
+		return s
+	}
+	var resp commandCodeCreditsResponse
+	if err := getJSON(ctx, commandCodeCreditsURL, map[string]string{
+		"Authorization": "Bearer " + key,
+		"user-agent":    "quota-dashboard",
+	}, &resp); err != nil {
+		s.Err = err
+		return s
+	}
+	s.Plan = strings.TrimSpace(resp.Plan)
+	if s.Plan == "" {
+		s.Plan = "GOAT"
+	}
+	s.Windows = commandCodeWindows(resp)
+	if len(s.Windows) == 0 {
+		s.Err = errors.New("响应中没有额度窗口")
+	}
+	return s
 }
 
 // ─── Antigravity (agy) ────────────────────────────────────────────────────
